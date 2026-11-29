@@ -1,0 +1,20 @@
+{
+  "name": "git-bolt-enforcer",
+  "description": "Enforces git-bolt BLAKE3 commitments on every commit in pull request merge rules.",
+  "url": "https://github.com/devonjonte/git-bolt-app",
+  "hook_attributes": {
+    "url": "https://YOUR-HOST.example.com/webhook",
+    "active": true
+  },
+  "public": false,
+  "default_permissions": {
+    "checks": "write",
+    "contents": "read",
+    "pull_requests": "read"
+  },
+  "default_events": [
+    "pull_request",
+    "check_suite",
+    "check_run"
+  ]
+}

@@ -1,0 +1,20 @@
+[package]
+name = "git-bolt-app"
+version = "0.1.0"
+edition = "2024"
+description = "GitHub App that enforces git-bolt BLAKE3 commitments on every commit in pull request merge rules"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+git-bolt = { git = "https://github.com/servil-software-factory/git-bolt", rev = "57d707943a6e4e2f45fdc0225ca1b1eb4be5ac3b" }
+hmac = "0.12"
+jsonwebtoken = "9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+tiny_http = "0.12"
+ureq = { version = "2", features = ["json"] }
+
+[dev-dependencies]
+tempfile = "3"
