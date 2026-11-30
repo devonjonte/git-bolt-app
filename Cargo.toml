@@ -6,7 +6,7 @@ description = "GitHub App that enforces git-bolt BLAKE3 commitments on every com
 license = "MIT OR Apache-2.0"
 
 [dependencies]
-git-bolt = { git = "https://github.com/servil-software-factory/git-bolt", rev = "57d707943a6e4e2f45fdc0225ca1b1eb4be5ac3b" }
+git-bolt = { git = "https://github.com/servil-software-factory/git-bolt", rev = "55da89fe6017a579be458731a0d30c1fa3825705" }
 hmac = "0.12"
 jsonwebtoken = "9"
 serde = { version = "1", features = ["derive"] }
