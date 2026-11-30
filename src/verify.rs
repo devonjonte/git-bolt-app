@@ -5,7 +5,11 @@ use git_bolt::chain::{CommitmentStatus, VerifySession, inspect_commit_chain_in_s
 use git_bolt::git::GitRepo;
 use git_bolt::hex::{decode_lower_hex, to_hex};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Verification outcome for a single commit in a pull request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,13 +101,16 @@ impl PrVerification {
     }
 }
 
-/// Enumerate commits in `base_sha..head_sha` (or just `[head_sha]` if `base_sha` is `None`)
-/// and strictly verify every single commit's BLAKE3 commitment chain using a shared `VerifySession`.
+/// Enumerate commits in `base_sha..head_sha` and strictly verify every single commit's BLAKE3
+/// commitment chain using a shared `VerifySession`. Fails closed if `base_sha` is empty or invalid.
 pub fn verify_pr_commits(
     repo_dir: &Path,
-    base_sha: Option<&str>,
+    base_sha: &str,
     head_sha: &str,
 ) -> Result<PrVerification, String> {
+    if !crate::webhook::is_valid_sha(base_sha) || !crate::webhook::is_valid_sha(head_sha) {
+        return Err("base_sha and head_sha must be valid 40-hex Git OIDs".to_string());
+    }
     let shas = list_commit_range(repo_dir, base_sha, head_sha)?;
     let mut repo = GitRepo::open(Some(repo_dir)).map_err(|e| format!("open repo: {e}"))?;
     let ctx = ContextKeys::default();
@@ -128,28 +135,16 @@ pub fn verify_pr_commits(
 
 fn list_commit_range(
     repo_dir: &Path,
-    base_sha: Option<&str>,
+    base_sha: &str,
     head_sha: &str,
 ) -> Result<Vec<String>, String> {
-    let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(repo_dir).arg("rev-list").arg("--reverse");
-    match base_sha {
-        Some(base) => {
-            cmd.arg(format!("{base}..{head_sha}"));
-        }
-        None => {
-            cmd.arg("-n").arg("1").arg(head_sha);
-        }
-    }
-    let out = cmd.output().map_err(|e| format!("git rev-list failed: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "git rev-list exited with {}: {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    let shas: Vec<String> = String::from_utf8_lossy(&out.stdout)
+    let range = format!("{base_sha}..{head_sha}");
+    let stdout = run_git_capture(
+        Some(repo_dir),
+        &["rev-list", "--reverse", &range, "--"],
+        None,
+    )?;
+    let shas: Vec<String> = stdout
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
@@ -158,51 +153,105 @@ fn list_commit_range(
     Ok(shas)
 }
 
-/// Fetch a GitHub repository into a fresh temporary bare repo using an ephemeral `GIT_ASKPASS`
-/// helper (keeping the installation token out of command-line arguments and git config).
+/// Fetch a GitHub repository into a fresh temporary bare repo using `GIT_CONFIG_*` environment
+/// variables (zero shell invocation, cleared global/system git config, token never in argv/disk).
 pub fn fetch_pr_into_bare_repo(
     bare_dir: &Path,
     clone_url: &str,
     install_token: &str,
     pr_number: Option<u64>,
-    base_sha: Option<&str>,
+    base_sha: &str,
     head_sha: &str,
 ) -> Result<(), String> {
-    run_git(None, &["init", "--bare", "--quiet", &bare_dir.to_string_lossy()], None)?;
+    if !crate::webhook::is_valid_github_clone_url(clone_url) {
+        return Err(format!("rejected non-GitHub clone_url: {clone_url}"));
+    }
+    if !crate::webhook::is_valid_sha(base_sha) || !crate::webhook::is_valid_sha(head_sha) {
+        return Err("invalid base_sha or head_sha".to_string());
+    }
+    let _ = run_git_capture(
+        None,
+        &["init", "--bare", "--quiet", &bare_dir.to_string_lossy()],
+        None,
+    )?;
 
-    // Build refspecs to fetch: head (via PR ref if available so fork PRs work) + base.
-    let mut refspecs = Vec::new();
-    if let Some(num) = pr_number {
-        refspecs.push(format!("+refs/pull/{num}/head:refs/heads/pr-head"));
-    } else {
-        refspecs.push(format!("+{head_sha}:refs/heads/pr-head"));
-    }
-    if let Some(base) = base_sha {
-        refspecs.push(format!("+{base}:refs/heads/pr-base"));
-    }
+    let head_refspec = match pr_number {
+        Some(num) => format!("+refs/pull/{num}/head:refs/heads/pr-head"),
+        None => format!("+{head_sha}:refs/heads/pr-head"),
+    };
+    let base_refspec = format!("+{base_sha}:refs/heads/pr-base");
 
-    let mut args = vec!["fetch", "--no-tags", "--quiet", clone_url];
-    for r in &refspecs {
-        args.push(r.as_str());
-    }
-    run_git(Some(bare_dir), &args, Some(install_token))?;
+    let _ = run_git_capture(
+        Some(bare_dir),
+        &["fetch", "--no-tags", "--quiet", "--", clone_url, &head_refspec, &base_refspec],
+        Some(install_token),
+    )?;
     Ok(())
 }
 
-fn run_git(dir: Option<&Path>, args: &[&str], token: Option<&str>) -> Result<(), String> {
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 0x3f) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 0x3f) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn run_git_capture(dir: Option<&Path>, args: &[&str], token: Option<&str>) -> Result<String, String> {
     let mut cmd = Command::new("git");
     if let Some(d) = dir {
         cmd.arg("-C").arg(d);
     }
     cmd.args(args);
     cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
+    cmd.env("GIT_CONFIG_SYSTEM", "/dev/null");
     if let Some(tok) = token {
-        // Use git's built-in credential helper reading from an env var so the token never hits argv or disk.
-        cmd.env("GIT_BOLT_APP_TOKEN", tok);
-        cmd.arg("-c")
-            .arg("credential.helper=!f() { echo username=x-access-token; echo password=$GIT_BOLT_APP_TOKEN; }; f");
+        let basic = encode_base64(format!("x-access-token:{tok}").as_bytes());
+        cmd.env("GIT_CONFIG_COUNT", "2");
+        cmd.env("GIT_CONFIG_KEY_0", "credential.helper");
+        cmd.env("GIT_CONFIG_VALUE_0", "");
+        cmd.env("GIT_CONFIG_KEY_1", "http.https://github.com/.extraheader");
+        cmd.env("GIT_CONFIG_VALUE_1", format!("AUTHORIZATION: basic {basic}"));
+    } else {
+        cmd.env("GIT_CONFIG_COUNT", "1");
+        cmd.env("GIT_CONFIG_KEY_0", "credential.helper");
+        cmd.env("GIT_CONFIG_VALUE_0", "");
     }
-    let out = cmd.output().map_err(|e| format!("failed to spawn git: {e}"))?;
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|e| format!("failed to spawn git: {e}"))?;
+    let deadline = Instant::now() + GIT_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("git {:?} timed out after {}s", args, GIT_TIMEOUT.as_secs()));
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                return Err(format!("wait on git failed: {e}"));
+            }
+        }
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("collect git output failed: {e}"))?;
     if !out.status.success() {
         return Err(format!(
             "git {:?} failed ({}): {}",
@@ -211,5 +260,5 @@ fn run_git(dir: Option<&Path>, args: &[&str], token: Option<&str>) -> Result<(),
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    Ok(())
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }

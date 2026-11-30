@@ -60,6 +60,26 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
+/// Validate that `s` is a strict 40-character hexadecimal Git OID.
+pub fn is_valid_sha(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Validate that `clone_url` is a safe `https://github.com/<owner>/<repo>[.git]` URL.
+pub fn is_valid_github_clone_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://github.com/") else {
+        return false;
+    };
+    if rest.is_empty()
+        || rest.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        || rest.contains("..")
+    {
+        return false;
+    }
+    let parts: Vec<&str> = rest.split('/').collect();
+    parts.len() == 2 && !parts[0].is_empty() && !parts[1].is_empty()
+}
+
 /// Normalized verification job extracted from a GitHub webhook event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckTarget {
@@ -159,6 +179,12 @@ pub fn parse_event(event_name: &str, body: &[u8]) -> Result<Option<CheckTarget>,
             let inst = ev
                 .installation
                 .ok_or_else(|| "pull_request event missing installation.id".to_string())?;
+            if !is_valid_github_clone_url(&ev.repository.clone_url) {
+                return Err(format!("rejected non-GitHub clone_url: {}", ev.repository.clone_url));
+            }
+            if !is_valid_sha(&ev.pull_request.base.sha) || !is_valid_sha(&ev.pull_request.head.sha) {
+                return Err("pull_request event contains invalid commit SHA".to_string());
+            }
             Ok(Some(CheckTarget {
                 installation_id: inst.id,
                 owner: ev.repository.owner.login,
@@ -178,7 +204,18 @@ pub fn parse_event(event_name: &str, body: &[u8]) -> Result<Option<CheckTarget>,
             let inst = ev
                 .installation
                 .ok_or_else(|| "check_suite event missing installation.id".to_string())?;
+            if !is_valid_github_clone_url(&ev.repository.clone_url) {
+                return Err(format!("rejected non-GitHub clone_url: {}", ev.repository.clone_url));
+            }
+            if !is_valid_sha(&ev.check_suite.head_sha) {
+                return Err("check_suite event contains invalid head_sha".to_string());
+            }
             let pr = ev.check_suite.pull_requests.first();
+            if let Some(p) = pr
+                && !is_valid_sha(&p.base.sha)
+            {
+                return Err("check_suite event contains invalid base_sha".to_string());
+            }
             Ok(Some(CheckTarget {
                 installation_id: inst.id,
                 owner: ev.repository.owner.login,
@@ -198,7 +235,18 @@ pub fn parse_event(event_name: &str, body: &[u8]) -> Result<Option<CheckTarget>,
             let inst = ev
                 .installation
                 .ok_or_else(|| "check_run event missing installation.id".to_string())?;
+            if !is_valid_github_clone_url(&ev.repository.clone_url) {
+                return Err(format!("rejected non-GitHub clone_url: {}", ev.repository.clone_url));
+            }
+            if !is_valid_sha(&ev.check_run.head_sha) {
+                return Err("check_run event contains invalid head_sha".to_string());
+            }
             let pr = ev.check_run.pull_requests.first();
+            if let Some(p) = pr
+                && !is_valid_sha(&p.base.sha)
+            {
+                return Err("check_run event contains invalid base_sha".to_string());
+            }
             Ok(Some(CheckTarget {
                 installation_id: inst.id,
                 owner: ev.repository.owner.login,

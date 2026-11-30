@@ -2,7 +2,7 @@ use git_bolt::chain::{CommitmentStatus, add_blake3_headers_to_commit};
 use git_bolt::git::{GitRepo, ObjKind};
 use git_bolt::hex::decode_lower_hex;
 use git_bolt_app::verify::verify_pr_commits;
-use git_bolt_app::webhook::{parse_event, sign_payload, verify_signature};
+use git_bolt_app::webhook::{is_valid_github_clone_url, is_valid_sha, parse_event, sign_payload, verify_signature};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -112,7 +112,7 @@ fn pr_with_all_bolt_commits_passes_verification() {
     let c1 = commit_with_bolt(tmp.path(), "a.txt", "alpha\n", "bolt commit 1");
     let c2 = commit_with_bolt(tmp.path(), "b.txt", "beta\n", "bolt commit 2");
 
-    let res = verify_pr_commits(tmp.path(), Some(&base), &c2).unwrap();
+    let res = verify_pr_commits(tmp.path(), &base, &c2).unwrap();
     assert!(res.all_verified(), "expected all commits verified: {:?}", res.commits);
     assert_eq!(res.commits.len(), 2);
     assert_eq!(res.commits[0].sha1, c1);
@@ -131,7 +131,7 @@ fn pr_with_plain_headerless_commit_fails_and_names_offender() {
     let _c1 = commit_with_bolt(tmp.path(), "a.txt", "alpha\n", "bolt commit 1");
     let c2_plain = commit_plain(tmp.path(), "b.txt", "beta\n", "plain headerless commit");
 
-    let res = verify_pr_commits(tmp.path(), Some(&base), &c2_plain).unwrap();
+    let res = verify_pr_commits(tmp.path(), &base, &c2_plain).unwrap();
     assert!(!res.all_verified());
     let failed = res.failed_commits();
     assert_eq!(failed.len(), 1);
@@ -173,10 +173,24 @@ fn pr_with_tampered_bolt_tree_header_fails_with_digest_mismatch() {
     let bad_hex = git_bolt::hex::to_hex(&bad_oid);
     git(tmp.path(), &["reset", "--hard", "-q", &bad_hex]);
 
-    let res = verify_pr_commits(tmp.path(), Some(&base), &bad_hex).unwrap();
+    let res = verify_pr_commits(tmp.path(), &base, &bad_hex).unwrap();
     assert!(!res.all_verified());
     assert!(matches!(
         res.commits[0].status,
         CommitmentStatus::DigestMismatch { .. }
     ));
+}
+
+#[test]
+fn validates_github_clone_urls_and_commit_shas() {
+    assert!(is_valid_github_clone_url("https://github.com/org/repo.git"));
+    assert!(is_valid_github_clone_url("https://github.com/org/repo"));
+    assert!(!is_valid_github_clone_url("file:///etc/passwd"));
+    assert!(!is_valid_github_clone_url("ext::sh -c id"));
+    assert!(!is_valid_github_clone_url("https://evil.example/org/repo.git"));
+    assert!(!is_valid_github_clone_url("https://github.com/org/../other.git"));
+
+    assert!(is_valid_sha("0123456789abcdef0123456789abcdef01234567"));
+    assert!(!is_valid_sha("--upload-pack=sh"));
+    assert!(!is_valid_sha("short"));
 }

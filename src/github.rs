@@ -3,9 +3,10 @@
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const CHECK_RUN_NAME: &str = "git-bolt";
+const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 pub struct GitHubAppConfig {
@@ -29,6 +30,24 @@ struct InstallTokenResp {
 #[derive(Deserialize)]
 struct CheckRunResp {
     id: u64,
+}
+
+#[derive(Deserialize)]
+struct CommitPrBase {
+    sha: String,
+}
+
+#[derive(Deserialize)]
+struct CommitPrResp {
+    number: u64,
+    base: CommitPrBase,
+}
+
+fn http_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout(HTTP_TIMEOUT)
+        .build()
 }
 
 impl GitHubAppConfig {
@@ -56,7 +75,8 @@ impl GitHubAppConfig {
             "{}/app/installations/{installation_id}/access_tokens",
             self.api_base.trim_end_matches('/')
         );
-        let resp: InstallTokenResp = ureq::post(&url)
+        let resp: InstallTokenResp = http_agent()
+            .post(&url)
             .set("Authorization", &format!("Bearer {jwt}"))
             .set("Accept", "application/vnd.github+json")
             .set("User-Agent", "git-bolt-app/0.1")
@@ -66,6 +86,32 @@ impl GitHubAppConfig {
             .into_json()
             .map_err(|e| format!("invalid installation token response: {e}"))?;
         Ok(resp.token)
+    }
+
+    /// Resolve `(pr_number, base_sha)` for a commit when a `check_suite` or `check_run` rerequest
+    /// omits `pull_requests` (e.g., fork PRs). Returns `None` if no associated PR exists.
+    pub fn resolve_pr_for_commit(
+        &self,
+        token: &str,
+        owner: &str,
+        repo: &str,
+        head_sha: &str,
+    ) -> Result<Option<(u64, String)>, String> {
+        let url = format!(
+            "{}/repos/{owner}/{repo}/commits/{head_sha}/pulls",
+            self.api_base.trim_end_matches('/')
+        );
+        let prs: Vec<CommitPrResp> = http_agent()
+            .get(&url)
+            .set("Authorization", &format!("Bearer {token}"))
+            .set("Accept", "application/vnd.github+json")
+            .set("User-Agent", "git-bolt-app/0.1")
+            .set("X-GitHub-Api-Version", "2022-11-28")
+            .call()
+            .map_err(|e| format!("resolve_pr_for_commit failed: {e}"))?
+            .into_json()
+            .map_err(|e| format!("invalid pulls response: {e}"))?;
+        Ok(prs.into_iter().next().map(|p| (p.number, p.base.sha)))
     }
 
     /// Create an `in_progress` Check Run named `git-bolt` on `head_sha`.
@@ -89,7 +135,8 @@ impl GitHubAppConfig {
                 "summary": "Fetching pull request commits and verifying BLAKE3 commitment chains."
             }
         });
-        let resp: CheckRunResp = ureq::post(&url)
+        let resp: CheckRunResp = http_agent()
+            .post(&url)
             .set("Authorization", &format!("Bearer {token}"))
             .set("Accept", "application/vnd.github+json")
             .set("User-Agent", "git-bolt-app/0.1")
@@ -124,7 +171,8 @@ impl GitHubAppConfig {
                 "summary": summary
             }
         });
-        ureq::patch(&url)
+        http_agent()
+            .patch(&url)
             .set("Authorization", &format!("Bearer {token}"))
             .set("Accept", "application/vnd.github+json")
             .set("User-Agent", "git-bolt-app/0.1")
